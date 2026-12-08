@@ -1,26 +1,29 @@
- # Byte-compiled / optimized / DLL files
+# Byte-compiled / optimized / DLL files
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
 
- # C extensions
+# C extensions
 *.so
 
- # Distribution / packaging
+# Distribution / packaging
 dist/
 build/
 *.egg-info/
 
- # Logs and databases
+# Logs and databases
 *.log
 *.sql
 *.sqlite
 
- # IDEs and editors
+# IDEs and editors
 .idea/
 .vscode/
 *.iml
+
+# Environment variables
+.env
 
 pretrained_models
 nohup/
