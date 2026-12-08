@@ -25,7 +25,67 @@ from utils.evaluation import atom_num
 from utils.misc_prop import get_model
 from utils.data import PDBProtein
 from utils import reconstruct
+from utils.evaluation.chemical_validity import check_molecular_graph
 from rdkit import Chem
+
+
+GUIDANCE_MODES = {
+    'repulsion': (False, False),
+    'bridge': (True, False),
+    'bridge_llm': (True, True),
+    'fragment_llm': (True, True),
+}
+
+
+def _guidance_options(sample_config, mode):
+    use_attraction, use_llm = GUIDANCE_MODES[mode]
+    return {
+        'use_repulsion': sample_config.get('use_repulsion', True),
+        'repulsion_start': sample_config.get('repulsion_start', 0.3),
+        'repulsion_options': sample_config.get('repulsion_options', {}),
+        'use_attraction': use_attraction,
+        'attraction_start': sample_config.get('attraction_start', 0.3),
+        'attraction_options': sample_config.get('attraction_options', {}),
+        'use_llm': use_llm,
+        'fragment_options': sample_config.get('fragment_options', {}) if mode == 'fragment_llm' else None,
+    }
+
+
+def _component_count(positions, atom_types):
+    elements = trans.get_atomic_number_from_index(atom_types, mode='add_aromatic')
+    aromatic = trans.is_aromatic_from_index(atom_types, mode='add_aromatic')
+    try:
+        mol = reconstruct.reconstruct_from_generated(positions, elements, aromatic)
+    except reconstruct.MolReconsError:
+        return None
+    return len(Chem.GetMolFrags(mol))
+
+
+def _sample_diagnostics(sample, graph, atom_bounds, pos_traj, type_traj, options, init_pos, init_types):
+    # 记录同一口袋下可对照的初始状态和末期连通性。
+    first, last = atom_bounds
+    num_steps = len(pos_traj)
+    start = max(options.get('attraction_start', 0.3), (options.get('fragment_options') or {}).get('start', 0))
+    first_late = next((frame for frame in range(num_steps) if (num_steps - 1 - frame) / num_steps < start), num_steps)
+    connectivity = [
+        {'frame': frame, 'components': _component_count(pos_traj[frame], type_traj[frame])}
+        for frame in range(max(0, first_late - 1), num_steps)
+    ]
+
+    # 保存局部编号，便于与该配体的 LLM 回复直接比对。
+    bridges = [
+        {'time_step': event['time_step'], **{
+            key: [(left - first, right - first) for left, right in event[key] if first <= left < right < last]
+            for key in ('pairs', 'preferred_selected')
+        }} for event in sample['bridge_history']
+    ]
+    return {
+        'initial_pos': init_pos[first:last].cpu().numpy(),
+        'initial_types': init_types[first:last].cpu().numpy(),
+        'llm_analysis': sample['llm_analysis'].get(graph),
+        'bridge_history': bridges,
+        'connectivity': connectivity,
+    }
 
 
 def unbatch_v_traj(ligand_v_traj, n_data, ligand_cum_atoms):
@@ -43,11 +103,14 @@ def sample_diffusion_ligand(model, data, num_samples, batch_size=16, device='cud
                             sample_num_atoms='prior', noise=False, pocket_info=None, 
                             atom_predictor_ckpt=None, atom_num_std = None,
                             pos_grad_w=1.0, v_grad_w=0, objective=('lipinski', 'qed', 'logp', 'affinity', 'sa'),
-                            targets=None, mc_sample_times=10, r_t=0.3, property_w=[2.5,1,1,1,1],):
+                            targets=None, mc_sample_times=10, r_t=0.3, property_w=[2.5,1,1,1,1],
+                            guidance_options=None, diagnostics=None, fixed_atom_count=None):
+    guidance_options = guidance_options or {}
     all_pred_pos, all_pred_v = [], []
     all_pred_pos_traj, all_pred_v_traj = [], []
     all_pred_v0_traj, all_pred_vt_traj = [], []
     time_list = []
+    init_rng = torch.Generator(device=device).manual_seed(torch.initial_seed())
     num_batch = int(np.ceil(num_samples / batch_size))
     current_i = 0
     for i in tqdm(range(num_batch)):
@@ -57,7 +120,10 @@ def sample_diffusion_ligand(model, data, num_samples, batch_size=16, device='cud
         t1 = time.time()
         with torch.no_grad():
             batch_protein = batch.protein_element_batch
-            if sample_num_atoms == 'prior':
+            if fixed_atom_count is not None:
+                ligand_num_atoms = [fixed_atom_count] * n_data
+                batch_ligand = torch.arange(n_data, device=device).repeat_interleave(fixed_atom_count)
+            elif sample_num_atoms == 'prior':
                 pocket_size = atom_num.get_space_size(data.protein_pos.detach().cpu().numpy())
                 ligand_num_atoms = [atom_num.sample_atom_num(pocket_size).astype(int) for _ in range(n_data)]
                 batch_ligand = torch.repeat_interleave(torch.arange(n_data), torch.tensor(ligand_num_atoms)).to(device)
@@ -76,13 +142,15 @@ def sample_diffusion_ligand(model, data, num_samples, batch_size=16, device='cud
             # init ligand pos
             center_pos = scatter_mean(batch.protein_pos, batch_protein, dim=0)
             batch_center_pos = center_pos[batch_ligand]
-            init_ligand_pos = batch_center_pos + torch.randn_like(batch_center_pos)
+            init_ligand_pos = batch_center_pos + torch.randn(
+                batch_center_pos.shape, dtype=batch_center_pos.dtype, device=device, generator=init_rng,
+            )
 
             # init ligand v
             if pos_only:
                 init_ligand_v = batch.ligand_atom_feature_full
             else:
-                init_ligand_v = torch.randint(0, model.num_classes, (len(batch_ligand),)).to(device)  
+                init_ligand_v = torch.randint(0, model.num_classes, (len(batch_ligand),), device=device, generator=init_rng)
                
                 r = model.sample_guided_flow_VP(
                     protein_pos=batch.protein_pos,
@@ -103,7 +171,8 @@ def sample_diffusion_ligand(model, data, num_samples, batch_size=16, device='cud
                     targets=targets,
                     mc_sample_times=mc_sample_times,
                     r_t=r_t,
-                    property_w=property_w
+                    property_w=property_w,
+                    **guidance_options,
                 )
             ligand_pos, ligand_v, ligand_pos_traj, ligand_v_traj = r['pos'], r['v'], r['pos_traj'], r['v_traj']
             # ligand_v0_traj, ligand_vt_traj = r['v1_traj'], r['vt_traj']
@@ -128,6 +197,13 @@ def sample_diffusion_ligand(model, data, num_samples, batch_size=16, device='cud
 
             all_step_v = unbatch_v_traj(ligand_v_traj, n_data, ligand_cum_atoms)
             all_pred_v_traj += [v for v in all_step_v]
+            if diagnostics is not None:
+                diagnostics.extend(
+                    _sample_diagnostics(r, graph, ligand_cum_atoms[graph:graph + 2],
+                                        all_step_pos[graph], all_step_v[graph], guidance_options,
+                                        init_ligand_pos, init_ligand_v)
+                    for graph in range(n_data)
+                )
 
         t2 = time.time()
         time_list.append(t2 - t1)
@@ -144,6 +220,8 @@ if __name__ == '__main__':
     parser.add_argument('--batch_size', type=int, default=5)
     parser.add_argument('--noise', action='store_true')
     parser.add_argument('--result_path', type=str, default='./results')
+    parser.add_argument('--guidance-mode', choices=GUIDANCE_MODES)
+    parser.add_argument('--num-atoms', type=int)
     args = parser.parse_args()
    
     if not os.path.exists(os.path.join(args.result_path, 'models')):
@@ -153,6 +231,13 @@ if __name__ == '__main__':
 
     # Load config
     config = misc.load_config(args.config)
+    if args.num_atoms is not None and (args.num_atoms < 2 or config.sample.pos_only):
+        parser.error('--num-atoms requires at least two atoms and joint position/type sampling')
+    mode = args.guidance_mode or config.sample.get('guidance_mode')
+    if mode is None:
+        mode = 'bridge' if config.sample.get('use_attraction', True) else 'repulsion'
+    guidance_options = _guidance_options(config.sample, mode)
+    logger.info('Guidance mode: %s; options: %s', mode, guidance_options)
     logger.info(config)
     misc.seed_all(config.sample.seed)
 
@@ -195,11 +280,13 @@ if __name__ == '__main__':
         if key.startswith('expert_pred'):
             ckpt['model'][key] = value
     model.load_state_dict(ckpt['model'])
+    model.eval()
     logger.info(f'Successfully load the model! {config.model.checkpoint}')
 
     data = test_set[args.data_id]
 
-    if config.sample.sample_num_atoms == 'predict':
+    pocket_info = None
+    if config.sample.sample_num_atoms == 'predict' and args.num_atoms is None:
         dataset_path = '../CrossDocked2020/atom_num_dataset.pkl'
         with open(dataset_path, 'rb') as f:
             dataset = pickle.load(f)
@@ -212,6 +299,7 @@ if __name__ == '__main__':
         pocket_info = torch.tensor([item['pocket_atom_num'], item['volume'], item['area'], item['pocket_size']]).float()
         pocket_info = pocket_info.to(args.device).unsqueeze(0)
 
+    diagnostics = []
     pred_pos, pred_v, pred_pos_traj, pred_v_traj, pred_v0_traj, pred_vt_traj, time_list = sample_diffusion_ligand(
         model, data, config.sample.num_samples,
         batch_size=args.batch_size, device=args.device,
@@ -229,7 +317,10 @@ if __name__ == '__main__':
         targets=config.sample.targets,
         mc_sample_times=config.sample.mc_sample_times,
         r_t=config.sample.r_t,
-        property_w=config.sample.property_w
+        property_w=config.sample.property_w,
+        guidance_options=guidance_options,
+        diagnostics=diagnostics,
+        fixed_atom_count=args.num_atoms,
     )
     result = {
         'data': data,
@@ -237,7 +328,12 @@ if __name__ == '__main__':
         'pred_ligand_v': pred_v,
         'pred_ligand_pos_traj': pred_pos_traj,
         'pred_ligand_v_traj': pred_v_traj,
-        'time': time_list
+        'time': time_list,
+        'guidance_mode': mode,
+        'guidance_options': guidance_options,
+        'seed': config.sample.seed,
+        'fixed_atom_count': args.num_atoms,
+        'sampling_diagnostics': diagnostics,
     }
     logger.info('Sample done!')
 
@@ -248,26 +344,40 @@ if __name__ == '__main__':
 
     # reconstruction
     gen_mols = []
-    n_recon_success, n_complete = 0, 0
+    n_recon_success, n_chemical_valid, n_complete = 0, 0, 0
     for sample_idx, (pred_pos, pred_v) in enumerate(zip(pred_pos, pred_v)):
         pred_atom_type = trans.get_atomic_number_from_index(pred_v, mode='add_aromatic')
         try:
             pred_aromatic = trans.is_aromatic_from_index(pred_v, mode='add_aromatic')
             mol = reconstruct.reconstruct_from_generated(pred_pos, pred_atom_type, pred_aromatic)
-            smiles = Chem.MolToSmiles(mol)
         except reconstruct.MolReconsError:
             gen_mols.append(None)
             continue
         n_recon_success += 1
 
-        if '.' in smiles:
+        graph_report = check_molecular_graph(mol)
+        n_chemical_valid += int(graph_report['graph_valid'])
+        if not (graph_report['graph_valid'] and graph_report['connected']):
             gen_mols.append(None)
             continue
+        Chem.SanitizeMol(mol)
         n_complete += 1
         gen_mols.append(mol)
     result['mols'] = gen_mols
     logger.info('Reconstruction done!')
     logger.info(f'n recon: {n_recon_success} n complete: {n_complete}')
+    logger.info('Chemically valid graphs: %d/%d; valid and complete: %.1f%% (target around 80%%)',
+                n_chemical_valid, len(gen_mols), 100 * n_complete / max(1, len(gen_mols)))
+    if guidance_options['use_llm']:
+        analyses = [item['llm_analysis'] for item in diagnostics if item['llm_analysis'] is not None]
+        preferred_selected = sum(len(event['preferred_selected']) for item in diagnostics for event in item['bridge_history'])
+        logger.info('LLM responses: %d/%d valid; %d preferred bridge selections across steps',
+                    sum(analysis['status'] == 'ok' for analysis in analyses), len(diagnostics), preferred_selected)
+        if mode == 'fragment_llm':
+            proposals = [entry for analysis in analyses for entry in analysis.get('fragments', [])]
+            guided = [entry for entry in proposals if entry.get('guided_steps', 0)]
+            logger.info('LLM fragments: %d proposed, %d guided, %d realized',
+                        len(proposals), len(guided), sum(entry.get('realized', False) for entry in guided))
 
     mols_save_path = os.path.join(args.result_path, f'sdf_{args.data_id}')
     os.makedirs(mols_save_path, exist_ok=True)

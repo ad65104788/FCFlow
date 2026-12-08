@@ -10,7 +10,7 @@ from models.common import compose_context, ShiftedSoftplus
 from models.egnn import EGNN
 from models.uni_transformer import UniTransformerO2TwoUpdateGeneral
 from force.repulsion import compute_repulsion_force
-from force.attraction import compute_fragment_attraction_force
+from llm.sampling_guidance import SamplingFragmentGuidance, SamplingFragmentShapeGuidance, compute_sampling_bridge
 
 
 def get_refine_net(refine_net_type, config):
@@ -864,7 +864,8 @@ class ScorePosNet3D_guided_flow(nn.Module):
                              noise=False, pos_grad_w=1.0, v_grad_w=0, 
                              objective=None, targets=None, mc_sample_times=None, r_t=None, property_w=None,
                              use_repulsion=True, repulsion_start=0.3, 
-                             use_attraction=True, attraction_start=0.3,):
+                             use_attraction=True, attraction_start=0.3, llm_ask_json=None,
+                             use_llm=False, repulsion_options=None, attraction_options=None, fragment_options=None):
     
         if num_steps is None:
             num_steps = self.num_timesteps
@@ -872,6 +873,17 @@ class ScorePosNet3D_guided_flow(nn.Module):
 
         protein_pos, init_ligand_pos, offset = center_pos(
             protein_pos, init_ligand_pos, batch_protein, batch_ligand, mode=center_pos_mode)
+        if use_llm and fragment_options is None and not use_attraction:
+            raise ValueError('LLM bridge ranking requires deterministic attraction')
+        bridge_ranker = SamplingFragmentGuidance(
+            protein_pos, protein_v, batch_protein, batch_ligand, ask_json=llm_ask_json,
+        ) if fragment_options is None and (use_llm or (use_attraction and llm_ask_json is not None)) else None
+        fragment_guide = SamplingFragmentShapeGuidance(
+            protein_pos, protein_v, batch_protein, batch_ligand, ask_json=llm_ask_json, **fragment_options,
+        ) if use_llm and fragment_options is not None else None
+        attraction_pairs, bridge_history = [], []
+        attraction_options = attraction_options or {}
+        repulsion_options = repulsion_options or {}
         pos_traj, v_traj = [], []
         v1_pred_traj, vt_pred_traj = [], []
         ligand_xt, ligand_vt = init_ligand_pos, init_ligand_v
@@ -886,25 +898,36 @@ class ScorePosNet3D_guided_flow(nn.Module):
         for i in tqdm(time_seq, desc='sampling', total=len(time_seq)):
             with torch.enable_grad():
                 # 初始化
-                t = torch.full(size=(num_graphs,), fill_value=delta_t*i*1000, dtype=torch.long, device=protein_pos.device)
                 left_time = delta_t * i
-                ligand_xt = ligand_xt.detach().requires_grad_(True)
+                step = int(left_time * 1000)
+                t = torch.full(size=(num_graphs,), fill_value=step, dtype=torch.long, device=protein_pos.device)
+                ligand_xt = ligand_xt.detach()
+                ligand_types = ligand_vt
                 ligand_vt = F.one_hot(ligand_vt, self.num_classes).float().detach().requires_grad_(True)
 
-                # 引力修正
-                attraction_pair = []
+                # 桥接与片段修正分别计算。
                 if use_attraction and left_time < attraction_start:
-                    attraction, attraction_pair = compute_fragment_attraction_force("add_aromatic", ligand_xt, ligand_vt, batch_ligand, attraction_pair,
-                                                                                    strength=5, max_force=2.5, max_distance=4, covalent_factor=1.3, target_factor=1.1)
-                    ligand_xt = ligand_xt.detach() + attraction * delta_t
+                    attraction, attraction_pairs, preferred_selected = compute_sampling_bridge(
+                        ligand_xt, ligand_types, batch_ligand, attraction_pairs, attraction_options,
+                        ranker=bridge_ranker, time_step=step, left_time=left_time,
+                    )
+                    bridge_history.append({'time_step': step, 'pairs': attraction_pairs,
+                                           'preferred_selected': preferred_selected})
+                    ligand_xt = ligand_xt + attraction * delta_t
+                fragment_bias = 0
+                if fragment_guide is not None:
+                    fragment_velocity, fragment_bias = fragment_guide.corrections(
+                        ligand_xt, ligand_types, left_time, step, self.num_classes,
+                    )
+                    ligand_xt = ligand_xt + fragment_velocity * delta_t
                 
                 # 斥力修正
                 if use_repulsion and left_time < repulsion_start:
-                    repulsion = compute_repulsion_force(ligand_xt, batch_ligand, 
-                                                        strength=0.075, max_force=2.5, cutoff=0.8, decay=0.1)
+                    repulsion = compute_repulsion_force(ligand_xt, batch_ligand, **repulsion_options)
                     ligand_xt = ligand_xt.detach() + repulsion * delta_t
 
                 # 获取预测值
+                ligand_xt = ligand_xt.requires_grad_(True)
                 preds = self(
                     protein_pos=protein_pos,
                     protein_v=protein_v,
@@ -916,7 +939,7 @@ class ScorePosNet3D_guided_flow(nn.Module):
                     time_step=t
                 )
                 x1_from_e = preds['pred_ligand_pos']
-                v1_from_e = preds['pred_ligand_v']
+                v1_from_e = preds['pred_ligand_v'] + fragment_bias
                 h_hat_0 = preds['final_ligand_h']
 
                 # 多属性梯度引导
@@ -953,7 +976,7 @@ class ScorePosNet3D_guided_flow(nn.Module):
             ligand_logits_v_next = ligand_vt_logits + (dv * delta_t) * nonzero_mask
 
             ligand_vt_prob = F.softmax(ligand_logits_v_next, dim=-1)
-            ligand_v_next = ligand_vt_prob.argmax(dim=-1)
+            ligand_v_next = ligand_types if pos_only else ligand_vt_prob.argmax(dim=-1)
             ligand_vt = ligand_v_next
             ligand_vt_logits = ligand_logits_v_next
             
@@ -963,11 +986,16 @@ class ScorePosNet3D_guided_flow(nn.Module):
 
         ligand_x1 = ligand_xt + offset[batch_ligand]
         ligand_v1 = ligand_vt
+        llm_guidance = fragment_guide or bridge_ranker
+        if fragment_guide is not None:
+            fragment_guide.finish(ligand_xt, ligand_v1)
         return {
             'pos': ligand_x1,
             'v': ligand_v1,
             'pos_traj': pos_traj,
             'v_traj': v_traj,
+            'llm_analysis': llm_guidance.analyses if llm_guidance is not None else {},
+            'bridge_history': bridge_history,
         }
 
     @torch.no_grad()

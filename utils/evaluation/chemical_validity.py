@@ -213,22 +213,34 @@ def check_bond_angles(mol, conf_id=-1, *, tolerance=15.0):
     return issues
 
 
-def check_chemical_validity(mol, conf_id=-1, *, overlap_distance=0.001, vdw_scale=0.65,
-                            bond_length_relative_tolerance=DEFAULT_BOND_LENGTH_RELATIVE_TOLERANCE,
-                            bond_angle_tolerance=15.0):
-    """Return the result of each check without changing the molecule or its coordinates."""
+def check_molecular_graph(mol):
+    # 化学图合法性与连通性独立，不读取构象。
     issues = {
         'connectivity': check_connectivity(mol),
         'atom_types': check_atom_types(mol),
         'valence': check_valence(mol),
         'aromaticity': check_aromaticity(mol),
-        'coordinates': check_coordinates(mol, conf_id),
     }
-    skipped = {}
     if not (issues['valence'] or issues['aromaticity']):
         status = Chem.SanitizeMol(Chem.Mol(mol), catchErrors=True)
         if status != Chem.SanitizeFlags.SANITIZE_NONE:
             issues['sanitization'] = [{'failed_operation': str(status)}]
+    return {
+        'graph_valid': bool(mol.GetNumAtoms()) and not any(
+            problems for key, problems in issues.items() if key != 'connectivity'
+        ),
+        'connected': not issues['connectivity'],
+        'issues': issues,
+    }
+
+
+def check_chemical_validity(mol, conf_id=-1, *, overlap_distance=0.001, vdw_scale=0.65,
+                            bond_length_relative_tolerance=DEFAULT_BOND_LENGTH_RELATIVE_TOLERANCE,
+                            bond_angle_tolerance=15.0, graph_report=None):
+    """Return independent graph and geometry checks, plus the legacy combined status."""
+    graph_report = check_molecular_graph(mol) if graph_report is None else graph_report
+    issues = {**graph_report['issues'], 'coordinates': check_coordinates(mol, conf_id)}
+    skipped = {}
 
     if issues['coordinates']:
         for name in ('atom_overlap', 'nonbonded_clashes', 'bond_lengths', 'bond_angles'):
@@ -245,7 +257,7 @@ def check_chemical_validity(mol, conf_id=-1, *, overlap_distance=0.001, vdw_scal
             ('bond_angles', check_bond_angles, bond_angle_tolerance),
         )
         for name, check, tolerance in length_and_angle_checks:
-            if any(issues.get(key) for key in ('atom_types', 'valence', 'aromaticity', 'sanitization')):
+            if not graph_report['graph_valid']:
                 skipped[name] = 'A valid molecular graph is required for geometry reference values'
                 continue
             try:
@@ -256,7 +268,8 @@ def check_chemical_validity(mol, conf_id=-1, *, overlap_distance=0.001, vdw_scal
             except (ValueError, RuntimeError) as error:
                 skipped[name] = str(error)
 
-    return {'valid': not any(issues.values()) and not skipped, 'issues': issues, 'skipped': skipped}
+    return {**graph_report, 'valid': graph_report['graph_valid'] and not any(issues.values()) and not skipped,
+            'issues': issues, 'skipped': skipped}
 
 
 def main():

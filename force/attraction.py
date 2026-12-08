@@ -12,7 +12,7 @@ from utils import reconstruct, transforms
 def compute_fragment_attraction_force(
         atom_mode, ligand_pos, ligand_v, batch_ligand, active_pairs=(),
         strength=5.0, max_force=2.5, max_distance=4.0,
-        covalent_factor=1.3, target_factor=1.1):
+        covalent_factor=1.3, target_factor=1.1, *, preferred_pairs=(), candidate_scores=None):
     """Select chemically feasible single bridges and translate rigid fragments.
 
     Bond orders, valence budgets and rings come from final reconstruction.
@@ -26,7 +26,8 @@ def compute_fragment_attraction_force(
         ligand_pos.detach().cpu().numpy(), elements,
         batch_ligand.detach().cpu().numpy(), active_pairs=active_pairs,
         strength=strength, max_force=max_force, max_distance=max_distance,
-        covalent_factor=covalent_factor, target_factor=target_factor)
+        covalent_factor=covalent_factor, target_factor=target_factor,
+        preferred_pairs=preferred_pairs, candidate_scores=candidate_scores)
     return torch.as_tensor(velocity, dtype=ligand_pos.dtype,
                             device=ligand_pos.device), next_pairs
 
@@ -166,7 +167,8 @@ def _bridge_geometry(i, j, xyz, adjacency, components, radii, ring, aromatic,
 
 def fragment_attraction_velocity(positions, elements, batches, active_pairs=(),
                                  strength=5., max_force=2.5, max_distance=4.,
-                                 covalent_factor=1.3, target_factor=1.1):
+                                 covalent_factor=1.3, target_factor=1.1, *, preferred_pairs=(),
+                                 candidate_scores=None):
     """Return bounded rigid-component velocities and selected global atom pairs.
 
     Existing rings stay rigid; only edges between components are proposed, and
@@ -182,6 +184,7 @@ def fragment_attraction_velocity(positions, elements, batches, active_pairs=(),
         raise ValueError('Force strengths must be nonnegative and max_distance positive')
     force = np.zeros_like(positions)
     next_pairs = []
+    preferred = set(preferred_pairs)
     for graph in np.unique(batches):
         indices = np.flatnonzero(batches == graph)
         if len(indices) < 2:
@@ -245,7 +248,12 @@ def fragment_attraction_velocity(positions, elements, batches, active_pairs=(),
                                             components, radii, ring, aromatic, target_factor)
                 if geometry is not None:
                     score, correction = geometry
-                    proposals.append(((i, j) not in pending_set, score, i, j, credit, correction))
+                    # 大模型只微调排序，已在执行的桥接仍优先。
+                    pair = (int(indices[i]), int(indices[j]))
+                    if candidate_scores is not None:
+                        candidate_scores[pair] = float(score)
+                    ranked_score = score - 0.15 if pair in preferred else score
+                    proposals.append(((i, j) not in pending_set, ranked_score, i, j, credit, correction))
         proposals.sort(key=lambda item: item[:4])
         component_velocity = np.zeros_like(xyz)
         for _, _, i, j, credit, correction in proposals:

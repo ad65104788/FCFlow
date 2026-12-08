@@ -4,7 +4,7 @@ from copy import deepcopy
 import numpy as np
 from rdkit.Chem import AllChem, Descriptors, Crippen, Lipinski
 from rdkit.Chem.FilterCatalog import *
-from rdkit.Chem.QED import qed
+from rdkit.Chem import QED
 
 from utils.evaluation.sascorer import compute_sa_score
 
@@ -22,16 +22,37 @@ def is_pains(mol):
         return True
 
 
+LIPINSKI_LIMITS = {
+    'exact_mw': (None, 500, False),
+    'hbd': (None, 5, True),
+    'hba': (None, 10, True),
+    'logp': (-2, 5, True),
+    'rotatable_bonds': (None, 10, True),
+}
+LOGP_RANGE = (-0.4, 5.6)
+
+
+def lipinski_details(mol, logp=None):
+    # 和评估脚本使用同一组规则与描述符。
+    values = {
+        'exact_mw': Descriptors.ExactMolWt(mol),
+        'hbd': Lipinski.NumHDonors(mol),
+        'hba': Lipinski.NumHAcceptors(mol),
+        'logp': get_logp(mol) if logp is None else logp,
+        'rotatable_bonds': Chem.rdMolDescriptors.CalcNumRotatableBonds(mol),
+    }
+    details = {}
+    for name, (lower, upper, inclusive) in LIPINSKI_LIMITS.items():
+        value = values[name]
+        below_upper = value <= upper if inclusive else value < upper
+        details[name] = {'value': float(value), 'passed': bool(below_upper and (lower is None or value >= lower))}
+    return details
+
+
 def obey_lipinski(mol):
     mol = deepcopy(mol)
     Chem.SanitizeMol(mol)
-    rule_1 = Descriptors.ExactMolWt(mol) < 500
-    rule_2 = Lipinski.NumHDonors(mol) <= 5
-    rule_3 = Lipinski.NumHAcceptors(mol) <= 10
-    logp = get_logp(mol)
-    rule_4 = (logp >= -2) & (logp <= 5)
-    rule_5 = Chem.rdMolDescriptors.CalcNumRotatableBonds(mol) <= 10
-    return np.sum([int(a) for a in [rule_1, rule_2, rule_3, rule_4, rule_5]])
+    return sum(rule['passed'] for rule in lipinski_details(mol).values())
 
 
 def get_basic(mol):
@@ -69,23 +90,29 @@ def get_logp(mol):
     return Crippen.MolLogP(mol)
 
 
-def get_chem(mol):
-    qed_score = qed(mol)
+def get_chem(mol, *, details=False):
+    qed_properties = QED.properties(mol)
+    qed_score = QED.qed(mol, qedProperties=qed_properties)
     sa_score = compute_sa_score(mol)
     logp_score = get_logp(mol)
-    lipinski_score = obey_lipinski(mol)
+    rules = lipinski_details(mol, logp_score)
+    lipinski_score = sum(rule['passed'] for rule in rules.values())
     ring_info = mol.GetRingInfo()
     ring_size = Counter([len(r) for r in ring_info.AtomRings()])
     # hacc_score = Lipinski.NumHAcceptors(mol)
     # hdon_score = Lipinski.NumHDonors(mol)
 
-    return {
+    metrics = {
         'qed': qed_score,
         'sa': sa_score,
         'logp': logp_score,
         'lipinski': lipinski_score,
         'ring_size': ring_size
     }
+    if details:
+        metrics['lipinski_rules'] = rules
+        metrics['qed_properties'] = dict(qed_properties._asdict())
+    return metrics
 
 
 def get_molecule_force_field(mol, conf_id=None, force_field='mmff', **kwargs):
