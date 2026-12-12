@@ -10,7 +10,7 @@ sample:
   center_pos_mode: protein
   sample_num_atoms: predict # prior 
   num_atoms_std: 0.01
-  guidance_mode: fragment_llm # repulsion / bridge / bridge_llm / fragment_llm
+  guidance_mode: repulsion # repulsion / bridge / bridge_llm / fragment_llm
 
   # 末期片段引导，不替代斥力或确定性桥接。
   fragment_options:

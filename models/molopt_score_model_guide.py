@@ -861,10 +861,10 @@ class ScorePosNet3D_guided_flow(nn.Module):
     def sample_guided_flow_VP(self, protein_pos, protein_v, batch_protein,
                              init_ligand_pos, init_ligand_v, batch_ligand,
                              num_steps=None, center_pos_mode=None, pos_only=False,
-                             noise=False, pos_grad_w=1.0, v_grad_w=0, 
+                             noise=False, pos_grad_w=None, v_grad_w=None, 
                              objective=None, targets=None, mc_sample_times=None, r_t=None, property_w=None,
-                             use_repulsion=True, repulsion_start=0.3, 
-                             use_attraction=True, attraction_start=0.3, llm_ask_json=None,
+                             use_repulsion=True, repulsion_start=None, 
+                             use_attraction=True, attraction_start=None, llm_ask_json=None,
                              use_llm=False, repulsion_options=None, attraction_options=None, fragment_options=None):
     
         if num_steps is None:

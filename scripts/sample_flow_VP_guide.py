@@ -120,6 +120,8 @@ def sample_diffusion_ligand(model, data, num_samples, batch_size=16, device='cud
         t1 = time.time()
         with torch.no_grad():
             batch_protein = batch.protein_element_batch
+
+            # init ligand atom num
             if fixed_atom_count is not None:
                 ligand_num_atoms = [fixed_atom_count] * n_data
                 batch_ligand = torch.arange(n_data, device=device).repeat_interleave(fixed_atom_count)
@@ -151,31 +153,39 @@ def sample_diffusion_ligand(model, data, num_samples, batch_size=16, device='cud
                 init_ligand_v = batch.ligand_atom_feature_full
             else:
                 init_ligand_v = torch.randint(0, model.num_classes, (len(batch_ligand),), device=device, generator=init_rng)
-               
-                r = model.sample_guided_flow_VP(
-                    protein_pos=batch.protein_pos,
-                    protein_v=batch.protein_atom_feature.float(),
-                    batch_protein=batch_protein,
-                    init_ligand_pos=init_ligand_pos,
-                    init_ligand_v=init_ligand_v,
-                    batch_ligand=batch_ligand,
 
-                    num_steps=num_steps,
-                    center_pos_mode=center_pos_mode,
-                    pos_only=pos_only,
-                    noise = noise,
-                    pos_grad_w = pos_grad_w, 
-                    v_grad_w = v_grad_w,
+            # sample ligand molecules in batch
+            r = model.sample_guided_flow_VP(
+                
+                # unchangable parameters: batch input and config.yaml(only atom num)
+                protein_pos=batch.protein_pos,
+                protein_v=batch.protein_atom_feature.float(),
+                batch_protein=batch_protein,
+                init_ligand_pos=init_ligand_pos,
+                init_ligand_v=init_ligand_v,
+                batch_ligand=batch_ligand,
 
-                    objective=objective,
-                    targets=targets,
-                    mc_sample_times=mc_sample_times,
-                    r_t=r_t,
-                    property_w=property_w,
-                    **guidance_options,
-                )
+                # flow matching parameters: config.yaml
+                num_steps=num_steps,
+                center_pos_mode=center_pos_mode,
+                pos_only=pos_only,
+                noise = noise,
+
+                # multi-properties guidence parameters: config.yaml
+                pos_grad_w = pos_grad_w, 
+                v_grad_w = v_grad_w,
+                objective=objective,
+                targets=targets,
+                mc_sample_times=mc_sample_times,
+                r_t=r_t,
+                property_w=property_w,
+
+                # repulsion, attraction and LLM parameters: config.yml
+                **guidance_options,
+            )
             ligand_pos, ligand_v, ligand_pos_traj, ligand_v_traj = r['pos'], r['v'], r['pos_traj'], r['v_traj']
             # ligand_v0_traj, ligand_vt_traj = r['v1_traj'], r['vt_traj']
+            
             # unbatch pos
             ligand_cum_atoms = np.cumsum([0] + ligand_num_atoms)
             ligand_pos_array = ligand_pos.cpu().numpy().astype(np.float64)
