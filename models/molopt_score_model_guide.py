@@ -9,6 +9,7 @@ from rdkit.Chem.QED import qed
 from models.common import compose_context, ShiftedSoftplus
 from models.egnn import EGNN
 from models.uni_transformer import UniTransformerO2TwoUpdateGeneral
+from models.atom_type_guidance import AtomTypeGuidance
 from force.repulsion import compute_repulsion_force
 from llm.sampling_guidance import SamplingFragmentGuidance, SamplingFragmentShapeGuidance, compute_sampling_bridge
 
@@ -865,11 +866,15 @@ class ScorePosNet3D_guided_flow(nn.Module):
                              objective=None, targets=None, mc_sample_times=None, r_t=None, property_w=None,
                              use_repulsion=True, repulsion_start=None, 
                              use_attraction=True, attraction_start=None, llm_ask_json=None,
-                             use_llm=False, repulsion_options=None, attraction_options=None, fragment_options=None):
+                             use_llm=False, repulsion_options=None, attraction_options=None, fragment_options=None,
+                             atom_type_options=None):
     
         if num_steps is None:
             num_steps = self.num_timesteps
         num_graphs = batch_protein.max().item() + 1
+        atom_type_guide = AtomTypeGuidance(self, atom_type_options) if atom_type_options and not pos_only else None
+        if atom_type_guide is not None and (use_attraction or use_llm):
+            raise ValueError('Atom type guidance requires geometry-only sampling without intermediate reconstruction')
 
         protein_pos, init_ligand_pos, offset = center_pos(
             protein_pos, init_ligand_pos, batch_protein, batch_ligand, mode=center_pos_mode)
@@ -942,9 +947,35 @@ class ScorePosNet3D_guided_flow(nn.Module):
                 v1_from_e = preds['pred_ligand_v'] + fragment_bias
                 h_hat_0 = preds['final_ligand_h']
 
+                if atom_type_guide is not None and atom_type_guide.due(left_time):
+                    selected_types = atom_type_guide.select(
+                        self, preds, {
+                            'protein_pos': protein_pos, 'protein_v': protein_v, 'batch_protein': batch_protein,
+                            'ligand_xt': ligand_xt, 'ligand_vt': ligand_vt, 'batch_ligand': batch_ligand,
+                            'time_step': t,
+                        }, ligand_types, batch_ligand, step, left_time,
+                    )
+                    edited = (selected_types != ligand_types).nonzero(as_tuple=True)[0]
+                    if len(edited):
+                        ligand_vt_logits = ligand_vt_logits.detach().clone()
+                        ligand_vt_logits[edited, selected_types[edited]] = ligand_vt_logits[edited].max(dim=-1).values + 1
+                        ligand_types = selected_types
+                        ligand_vt = F.one_hot(selected_types, self.num_classes).float().requires_grad_(True)
+                        preds = self(
+                            protein_pos=protein_pos, protein_v=protein_v, batch_protein=batch_protein,
+                            ligand_xt=ligand_xt, ligand_vt=ligand_vt, batch_ligand=batch_ligand, time_step=t,
+                        )
+                        x1_from_e = preds['pred_ligand_pos']
+                        v1_from_e = preds['pred_ligand_v'] + fragment_bias
+                        h_hat_0 = preds['final_ligand_h']
+
                 # 多属性梯度引导
-                pos_guidance, v_guidance = self.mult_goals_guidence(t, h_hat_0, protein_pos, batch_ligand, ligand_xt, ligand_vt,
-                                                                    objective, targets, mc_sample_times, r_t, property_w)
+                pos_guidance, v_guidance = 0, 0
+                if pos_grad_w or v_grad_w:
+                    pos_guidance, v_guidance = self.mult_goals_guidence(
+                        t, h_hat_0, protein_pos, batch_ligand, ligand_xt, ligand_vt,
+                        objective, targets, mc_sample_times, r_t, property_w,
+                    )
             
             a_bar_hat = self.a_bar_hat(delta_t, t, batch_ligand)
             para_x = a_bar_hat / (2 * (self.alphas_cumprod.index_select(0, t.int())))
@@ -996,6 +1027,7 @@ class ScorePosNet3D_guided_flow(nn.Module):
             'v_traj': v_traj,
             'llm_analysis': llm_guidance.analyses if llm_guidance is not None else {},
             'bridge_history': bridge_history,
+            'atom_type_history': atom_type_guide.history if atom_type_guide is not None else [],
         }
 
     @torch.no_grad()

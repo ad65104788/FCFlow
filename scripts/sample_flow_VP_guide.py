@@ -48,6 +48,7 @@ def _guidance_options(sample_config, mode):
         'attraction_options': sample_config.get('attraction_options', {}),
         'use_llm': use_llm,
         'fragment_options': sample_config.get('fragment_options', {}) if mode == 'fragment_llm' else None,
+        'atom_type_options': sample_config.get('atom_type_options'),
     }
 
 
@@ -64,12 +65,8 @@ def _component_count(positions, atom_types):
 def _sample_diagnostics(sample, graph, atom_bounds, pos_traj, type_traj, options, init_pos, init_types):
     # 记录同一口袋下可对照的初始状态和末期连通性。
     first, last = atom_bounds
-    num_steps = len(pos_traj)
-    start = max(options.get('attraction_start', 0.3), (options.get('fragment_options') or {}).get('start', 0))
-    first_late = next((frame for frame in range(num_steps) if (num_steps - 1 - frame) / num_steps < start), num_steps)
     connectivity = [
-        {'frame': frame, 'components': _component_count(pos_traj[frame], type_traj[frame])}
-        for frame in range(max(0, first_late - 1), num_steps)
+        {'frame': len(pos_traj) - 1, 'components': _component_count(pos_traj[-1], type_traj[-1])}
     ]
 
     # 保存局部编号，便于与该配体的 LLM 回复直接比对。
@@ -85,6 +82,12 @@ def _sample_diagnostics(sample, graph, atom_bounds, pos_traj, type_traj, options
         'llm_analysis': sample['llm_analysis'].get(graph),
         'bridge_history': bridges,
         'connectivity': connectivity,
+        'atom_type_history': [
+            {**{key: value[graph] if key.startswith('predicted_') else value
+                for key, value in event.items() if key != 'edits'},
+             'edits': [(row - first, old, new) for row, old, new in event['edits'][graph]]}
+            for event in sample.get('atom_type_history', [])
+        ],
     }
 
 
@@ -247,6 +250,12 @@ if __name__ == '__main__':
     if mode is None:
         mode = 'bridge' if config.sample.get('use_attraction', True) else 'repulsion'
     guidance_options = _guidance_options(config.sample, mode)
+    if guidance_options['atom_type_options']:
+        if config.sample.pos_only:
+            logger.info('Atom type guidance is inactive for position-only sampling')
+        elif mode != 'repulsion':
+            parser.error('atom_type_options requires repulsion mode because bridge/fragment modes reconstruct intermediate states')
+        logger.info('Atom type guidance uses checkpoint-normalized property predictions')
     logger.info('Guidance mode: %s; options: %s', mode, guidance_options)
     logger.info(config)
     misc.seed_all(config.sample.seed)
@@ -261,6 +270,9 @@ if __name__ == '__main__':
     # Transforms
     protein_featurizer = trans.FeaturizeProteinAtom()
     ligand_atom_mode = ckpt['config'].data.transform.ligand_atom_mode
+    if guidance_options['atom_type_options'] and not config.sample.pos_only:
+        if ligand_atom_mode != 'add_aromatic' or ckpt['config'].data.name not in ('pl_ba', 'pl_ba_abs'):
+            parser.error('atom_type_options requires add_aromatic encoding and pl_ba/pl_ba_abs affinity normalization')
     ligand_featurizer = trans.FeaturizeLigandAtom(ligand_atom_mode)
     transform = Compose([
         protein_featurizer,
@@ -378,6 +390,11 @@ if __name__ == '__main__':
     logger.info(f'n recon: {n_recon_success} n complete: {n_complete}')
     logger.info('Chemically valid graphs: %d/%d; valid and complete: %.1f%% (target around 80%%)',
                 n_chemical_valid, len(gen_mols), 100 * n_complete / max(1, len(gen_mols)))
+    atom_type_events = [event for item in diagnostics for event in item['atom_type_history']]
+    if atom_type_events:
+        logger.info('Atom type guidance: %d sample-events, %d accepted replacements, maximum event time %.2fs',
+                    len(atom_type_events), sum(len(event['edits']) for event in atom_type_events),
+                    max(event['elapsed_seconds'] for event in atom_type_events))
     if guidance_options['use_llm']:
         analyses = [item['llm_analysis'] for item in diagnostics if item['llm_analysis'] is not None]
         preferred_selected = sum(len(event['preferred_selected']) for item in diagnostics for event in item['bridge_history'])

@@ -7,6 +7,7 @@ from rdkit.Chem.FilterCatalog import *
 from rdkit.Chem import QED
 
 from utils.evaluation.sascorer import compute_sa_score
+from utils.evaluation.chemical_objective import LOGP_RANGE
 
 
 def is_pains(mol):
@@ -29,9 +30,6 @@ LIPINSKI_LIMITS = {
     'logp': (-2, 5, True),
     'rotatable_bonds': (None, 10, True),
 }
-LOGP_RANGE = (-0.4, 5.6)
-
-
 def lipinski_details(mol, logp=None):
     # 和评估脚本使用同一组规则与描述符。
     values = {

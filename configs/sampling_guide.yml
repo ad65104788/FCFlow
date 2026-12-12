@@ -24,9 +24,22 @@ sample:
   targets: null
   property_w: [2,2,1,2,2]
   pos_grad_w: 100.0
-  v_grad_w: 1.0
+  v_grad_w: 0.0
   mc_sample_times: 10
   r_t: 0.3
+
+  # 仅用模型属性预测筛选原子类型，在剩余坐标流中共同演化。
+  atom_type_options:
+    times: [0.30, 0.14]
+    candidates: 4
+    max_edits: 2
+    probability_ratio: 0.05
+    prior_weight: 0.01
+    vina_target: -11.0
+    affinity_scale: 16.0
+    logp_min: -15.230600357055664
+    logp_max: 15.62600040435791
+    time_budget: 18.0
 
   # 斥力参数
   use_repulsion: True

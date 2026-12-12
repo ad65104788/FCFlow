@@ -41,6 +41,20 @@ python ./scripts/sample_flow_VP_guide.py --config ./configs/sampling_guide.yml -
 ```
 Replace ```{i}``` with the index of the data. ```i``` should be between 0 and 99 for the testset. ```--pos_grad_w ```controls the guidance strength. The value is set to 350 in the paper but can be adjusted as needed.
 
+### 采样中的原子类型择优
+
+`configs/sampling_guide.yml` 中的 `sample.atom_type_options` 启用离散原子类型搜索。设置为 `null` 可关闭，进行同随机种子对照。配置将 `v_grad_w` 设为 `0.0`，离散搜索独立执行。
+
+在剩余时间约为 0.30 和 0.14 时，模型使用当前蛋白口袋、原子坐标、类型和时间步共同产生的属性预测，对非芳香 C→N/O 替换计算一阶方向，并结合类型预测概率筛选候选。每个时点最多复核 4 个批次候选，每个分子每个候选至多替换 2 个原子。候选会完整通过当前模型重新预测属性，只有预测综合分数下降且预测亲和力保持或改善时才接受。选中类型同时写入类别流的累计状态，并重新执行模型前向预测，使剩余坐标流与类型选择共同演化。
+
+采样阶段使用模型预测的化学缺损和亲和力差距。化学缺损的阈值、权重与后处理共享 `utils/evaluation/chemical_objective.py`，综合分数为 `chemical_deficit + max(predicted_vina - vina_target, 0) / 3`。属性归一化必须与 checkpoint 的训练标签一致。当前配置使用 `lipinski × 5`、`affinity × -16` 以及 logP 的逆线性映射。logP 上下界由本地 `*_with_all_property.lmdb` 的标签与对应原始分子描述符核对得到，替换训练数据或 checkpoint 时需要同步配置。
+
+每次筛选检查 18 秒软预算，超时后停止继续枚举，并关闭本批次后续筛选。已开始的单次模型前向会执行完毕，因此事件耗时可能超过 18 秒。每批最多触发两个时点，额外前向最多 8 次候选复核和 2 次接受后的状态重算。耗时和选择记录保存在结果文件的 `sampling_diagnostics[*].atom_type_history`，其中属性分数为模型预测值。
+
+此配置使用 `repulsion` 模式。当前已有的 bridge/fragment 分支依赖中间重建，启用离散搜索时会检查这一依赖。连通性诊断仅检查采样完成后的最终帧。RDKit 化学指标和 Vina 实测均在采样完成、重建后进行。批处理的 `--refine` 继续使用原化学缺损与 Vina 联合排序，并在原分子 Vina 可用时，仅从 Vina 优于或等于原分子的候选中选择。
+
+效果验证应分别比较同种子下搜索关闭、搜索开启的原始采样结果，以及两者采用相同后处理预算后的结果，同时记录有效率、接受替换数、化学指标、实测 Vina 和总耗时。模型依赖性可通过去掉概率约束、打乱属性预测、将替换推迟到采样结束后的消融验证。后续训练可使用重建后的真实排序结果构造同口袋的偏好对，校准当前模型的属性头及类型预测头。
+
 ### ⚖️ Evaluating
 
 ```bash

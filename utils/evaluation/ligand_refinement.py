@@ -7,7 +7,8 @@ from tempfile import TemporaryDirectory
 import numpy as np
 from rdkit import Chem, rdBase
 
-from utils.evaluation.scoring_func import LOGP_RANGE, get_chem
+from utils.evaluation.scoring_func import get_chem
+from utils.evaluation.chemical_objective import chemical_deficit
 
 
 @dataclass
@@ -16,14 +17,6 @@ class Candidate:
     chemistry: dict
     edits: tuple = ()
     vina: float = float('inf')
-
-
-def chemical_deficit(chemistry):
-    logp = chemistry['logp']
-    return (4 * max(0.401 - chemistry['qed'], 0)
-            + 2 * max(0.421 - chemistry['sa'], 0)
-            + 0.2 * max(4 - chemistry['lipinski'], 0)
-            + max(LOGP_RANGE[0] - logp, logp - LOGP_RANGE[1], 0) / 4)
 
 
 def _edits(molecule):
@@ -178,7 +171,10 @@ def refine_ligand(molecule, ligand_filename, protein_root, vina_target, *, round
                 continue
             if score < candidate.vina:
                 candidates.append(Candidate(updated, candidate.chemistry, (*candidate.edits, ('pose',)), score))
-    return parent, choose_candidate(candidates, vina_target), sum(isfinite(item.vina) for item in candidates)
+    eligible = candidates
+    if isfinite(parent.vina):
+        eligible = [candidate for candidate in candidates if candidate.vina <= parent.vina]
+    return parent, choose_candidate(eligible, vina_target), sum(isfinite(item.vina) for item in candidates)
 
 
 def refinement_path(source):
